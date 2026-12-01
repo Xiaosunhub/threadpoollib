@@ -101,6 +101,17 @@
 #define THREADPOOL_CFG_ENABLE_WORK_STEALING 1
 #endif
 
+/*
+ * Lifecycle observers (PoolObserver / add_observer).
+ *
+ * Set to 0 to compile out every observer notification site. The API
+ * still compiles (add_observer becomes a no-op) so callers need no
+ * #ifdef. Saves a shared_ptr snapshot and callback walk per event.
+ */
+#ifndef THREADPOOL_CFG_ENABLE_OBSERVERS
+#define THREADPOOL_CFG_ENABLE_OBSERVERS 1
+#endif
+
 
 /* ============================================================ */
 
@@ -163,12 +174,20 @@
  * non-movable return types are accepted; submit_shared() carries the
  * result in a shared_ptr for the same reason. References, move-only
  * arguments and function objects are explicitly supported throughout.
+ *
+ * 5.4.0 adds failure retry (submit_with_retry and friends: bounded
+ * attempts with fixed / linear / exponential backoff and a predicate),
+ * dependency DAGs (submit_after: run a callable once all dependency
+ * futures are ready, with exception and cancellation propagation), and
+ * lifecycle observers (PoolObserver: submit / start / success / failure
+ * / cancel / discard callbacks over a TaskMeta snapshot). Observers can
+ * be compiled out with THREADPOOL_CFG_ENABLE_OBSERVERS=0.
  */
 #define THREADPOOL_VERSION_MAJOR 5
-#define THREADPOOL_VERSION_MINOR 3
+#define THREADPOOL_VERSION_MINOR 4
 #define THREADPOOL_VERSION_PATCH 0
 
-#define THREADPOOL_VERSION_STRING "5.3.0"
+#define THREADPOOL_VERSION_STRING "5.4.0"
 
 
 enum class PoolStopMode
@@ -757,8 +776,184 @@ private:
 };
 
 
+/*
+ * Snapshot handed to observers for one lifecycle event (5.4.0).
+ *
+ * It carries identity, not the callable or its result: an observer must
+ * never keep the task alive or mutate its state. The duration is filled
+ * for success/failure events and is zero elsewhere.
+ */
+struct TaskMeta
+{
+    std::uint64_t sequence = 0;
+    int priority = 0;
+    std::size_t worker_id = 0;
+
+    CancellationToken token;
+
+    std::chrono::nanoseconds duration{0};
+    std::exception_ptr error;
+};
+
+
+/**
+ * Lifecycle observer interface (5.4.0).
+ *
+ * Every method has a default no-op implementation, so a derived class
+ * only overrides the events it cares about. Callbacks run on the worker
+ * thread that executes the task (on_submit runs on the submitting
+ * thread), outside of the pool's internal lock. An exception thrown by
+ * any callback is swallowed - an observer can never break a task.
+ *
+ * Observers are not themselves synchronized: implementations that keep
+ * shared state must provide their own locking.
+ */
+class PoolObserver
+{
+public:
+    virtual ~PoolObserver() = default;
+
+    virtual void on_submit(const TaskMeta&) {}
+
+    virtual void on_start(const TaskMeta&) {}
+
+    virtual void on_success(const TaskMeta&) {}
+
+    virtual void on_failure(const TaskMeta&) {}
+
+    virtual void on_cancel(const TaskMeta&) {}
+
+    virtual void on_discard(const TaskMeta&) {}
+};
+
+
 namespace threadpool_detail
 {
+
+/*
+ * Retry policy (5.4.0).
+ *
+ * The whole retry loop lives inside the packaged_task callable, so a
+ * task with N attempts still occupies one worker, not N submissions.
+ * Bound arguments are reused across attempts, so they must be safe to
+ * pass as lvalues more than once (a move-only argument is consumed by
+ * the first attempt - use submit_shared / a shared_ptr in that case).
+ */
+enum class RetryBackoff
+{
+    NONE,
+    FIXED,
+    LINEAR,
+    EXPONENTIAL
+};
+
+
+struct RetryPolicy
+{
+    /* Total attempts, including the first one. Values below 1 clamp to 1. */
+    std::size_t max_attempts = 3;
+
+    RetryBackoff backoff = RetryBackoff::NONE;
+
+    std::chrono::milliseconds initial_delay{1};
+
+    /* Exponential / linear growth is capped here. */
+    std::chrono::milliseconds max_delay{1000};
+
+    /*
+     * Optional predicate over the last exception. Returning false stops
+     * retrying and rethrows that exception. An empty predicate retries
+     * every exception except TaskCancelled (cancellation is a request,
+     * not a failure worth repeating).
+     */
+    std::function<bool(std::exception_ptr)> retry_if;
+};
+
+
+/*
+ * Delay before attempt number 'completed' (1-based count of attempts
+ * already made). Kept as a plain inline helper so the retry loop in the
+ * header has no state of its own.
+ */
+inline std::chrono::milliseconds retry_backoff_delay(
+    const RetryPolicy& policy,
+    std::size_t completed
+)
+{
+    if(policy.backoff == RetryBackoff::NONE)
+        return std::chrono::milliseconds{0};
+
+
+    /*
+     * Saturating multiplier: an exponential policy with a large attempt
+     * count must not overflow before it reaches max_delay.
+     */
+    const std::uint64_t cap =
+        policy.max_delay.count() > 0
+            ? static_cast<std::uint64_t>(
+                policy.max_delay.count()
+            )
+            : 0;
+
+    if(cap == 0)
+        return std::chrono::milliseconds{0};
+
+
+    const std::uint64_t initial =
+        policy.initial_delay.count() > 0
+            ? static_cast<std::uint64_t>(
+                policy.initial_delay.count()
+            )
+            : 0;
+
+    if(initial == 0)
+        return std::chrono::milliseconds{0};
+
+
+    /*
+     * Saturating growth: stop as soon as the next step would pass the
+     * cap, so a large attempt count never overflows before clamping.
+     * FIXED keeps delay == initial; LINEAR adds initial each time;
+     * EXPONENTIAL doubles the previous delay.
+     */
+    if(policy.backoff == RetryBackoff::FIXED)
+    {
+        return std::chrono::milliseconds(
+            static_cast<std::chrono::milliseconds::rep>(
+                initial < cap ? initial : cap
+            )
+        );
+    }
+
+
+    std::uint64_t delay = initial;
+
+    for(std::size_t i = 1; i < completed; ++i)
+    {
+        const std::uint64_t step =
+            policy.backoff == RetryBackoff::LINEAR
+                ? initial
+                : delay;
+
+        if(delay >= cap || step >= cap - delay)
+        {
+            return std::chrono::milliseconds(
+                static_cast<std::chrono::milliseconds::rep>(cap)
+            );
+        }
+
+        delay += step;
+    }
+
+
+    const std::uint64_t ms = delay;
+
+
+    return std::chrono::milliseconds(
+        static_cast<std::chrono::milliseconds::rep>(ms)
+    );
+}
+
 
 /*
  * Shared state of one periodic chain (5.2.0).
@@ -1510,6 +1705,104 @@ public:
 
 
     // ============================================================
+    // Failure retry (5.4.0)
+    // ============================================================
+
+    /**
+     * Submit a callable that is retried on failure (priority 0).
+     *
+     * The whole retry loop runs inside one packaged_task on one worker:
+     * a task with N attempts still counts and occupies one task. If the
+     * callable keeps throwing up to policy.max_attempts, the future
+     * receives the LAST exception. A CancellationToken is checked before
+     * every attempt and during backoff, so a cancelled task stops at
+     * once with TaskCancelled rather than sleeping out its delay.
+     *
+     * Bound arguments are reused across attempts as lvalues, so they
+     * must be safe to call repeatedly (see threadpool_detail::RetryPolicy).
+     *
+     * Throws std::runtime_error if the pool is stopped.
+     */
+    template <class F, class... Args>
+    auto submit_with_retry(
+        threadpool_detail::RetryPolicy policy,
+        F&& f,
+        Args&&... args
+    )
+        -> std::future<
+            std::invoke_result_t<F, Args...>
+        >;
+
+
+    template <class F, class... Args>
+    auto submit_with_retry_priority(
+        int priority,
+        threadpool_detail::RetryPolicy policy,
+        F&& f,
+        Args&&... args
+    )
+        -> std::future<
+            std::invoke_result_t<F, Args...>
+        >;
+
+
+    /* Token-aware variant: returns the full TaskResult. */
+    template <class F, class... Args>
+    auto submit_with_retry_token(
+        int priority,
+        threadpool_detail::RetryPolicy policy,
+        CancellationToken token,
+        F&& f,
+        Args&&... args
+    )
+        -> TaskResult<
+            std::invoke_result_t<F, Args...>
+        >;
+
+
+    // ============================================================
+    // Dependency DAG (5.4.0)
+    // ============================================================
+
+    /**
+     * Run f once every dependency future is ready (priority 0).
+     *
+     * All dependency futures are consumed with get(), so an exception
+     * from any dependency is propagated to the returned future and f is
+     * not called. If a dependency carries TaskCancelled, that too is
+     * propagated. The waiter occupies one worker while blocking; keep a
+     * spare worker if the dependencies run in this same pool.
+     *
+     * If the waiter is discarded (clear / stop(IMMEDIATE)) or rejected,
+     * the returned future completes with std::runtime_error instead of
+     * hanging.
+     *
+     * Throws std::runtime_error if the pool is stopped.
+     */
+    template <class T, class F, class... Args>
+    auto submit_after(
+        std::vector<std::future<T>> deps,
+        F&& f,
+        Args&&... args
+    )
+        -> std::future<
+            std::invoke_result_t<F, Args...>
+        >;
+
+
+    template <class T, class F, class... Args>
+    auto submit_after_priority(
+        int priority,
+        std::vector<std::future<T>> deps,
+        F&& f,
+        Args&&... args
+    )
+        -> std::future<
+            std::invoke_result_t<F, Args...>
+        >;
+
+
+    // ============================================================
     // Periodic tasks (5.2.0)
     // ============================================================
 
@@ -1685,6 +1978,32 @@ public:
 
 
     bool is_paused() const;
+
+
+    // ============================================================
+    // Lifecycle observers (5.4.0)
+    // ============================================================
+
+    /**
+     * Register a lifecycle observer.
+     *
+     * The pool keeps a shared_ptr, so the caller may drop its own copy.
+     * Registering the same observer twice calls it twice. Callbacks are
+     * made outside the internal lock; an observer that keeps shared
+     * state must synchronize it itself. Duplicate registrations of the
+     * same object are advisory - use remove_observer to unregister.
+     *
+     * When THREADPOOL_CFG_ENABLE_OBSERVERS=0 this is a no-op.
+     */
+    void add_observer(std::shared_ptr<PoolObserver> observer);
+
+
+    /** Remove every registration of the given observer object. */
+    void remove_observer(const PoolObserver* observer);
+
+
+    /** Remove all observers. */
+    void clear_observers();
 
 
     /**
@@ -2744,6 +3063,30 @@ private:
 
 private:
 
+    /*
+     * Observer dispatch helpers (5.4.0).
+     *
+     * Each takes a copy of the observer snapshot under observers_mtx_,
+     * then calls the matching method outside the lock, with every
+     * callback exception swallowed. When observers are compiled out
+     * these are inline no-ops, so the notification sites need no #ifdef.
+     */
+    void notify_submit(
+        std::uint64_t sequence,
+        int priority
+    );
+
+    void notify_start(const TaskMeta& meta);
+
+    void notify_success(const TaskMeta& meta);
+
+    void notify_failure(const TaskMeta& meta);
+
+    void notify_cancel(const TaskMeta& meta);
+
+    void notify_discard(const TaskMeta& meta);
+
+
     /**
      * Common implementation shared by the throwing and non-throwing
      * submission APIs.
@@ -3161,6 +3504,22 @@ private:
 
 
     std::function<void()> reject_callback_;
+
+
+    /*
+     * Observer snapshot (5.4.0).
+     *
+     * Guarded by its own mutex so a callback never runs under mtx_ and an
+     * add/remove never blocks on a task that is inside a user callback.
+     * A snapshot is taken by copying the shared_ptr, so a callback walk
+     * sees a stable list even if observers are added concurrently.
+     */
+#if THREADPOOL_CFG_ENABLE_OBSERVERS
+    mutable std::mutex observers_mtx_;
+
+    std::shared_ptr<std::vector<std::shared_ptr<PoolObserver>>> observers_ =
+        std::make_shared<std::vector<std::shared_ptr<PoolObserver>>>();
+#endif
 
 
     /*
@@ -3597,6 +3956,418 @@ std::future<std::shared_ptr<T>> ThreadPool::submit_shared_priority(
 
 
 // ============================================================
+// submit_with_retry (5.4.0)
+// ============================================================
+
+/*
+ * The retry wrapper is submitted through do_submit_token_ex with
+ * skip_on_cancel = true: a token cancelled before the task starts makes
+ * packaged_task throw TaskCancelled, exactly like submit_token(). The
+ * wrapper itself re-checks the token before every attempt and between
+ * backoff slices, so a cancellation arriving mid-retry is honoured.
+ *
+ * Bound arguments are passed as lvalues on every attempt. That is what
+ * makes a callable with state work across attempts, but it also means a
+ * move-only argument is consumed by the first attempt - callers who need
+ * one should capture it in a shared_ptr themselves.
+ */
+template <class F, class... Args>
+auto ThreadPool::submit_with_retry_token(
+    int priority,
+    threadpool_detail::RetryPolicy policy,
+    CancellationToken token,
+    F&& f,
+    Args&&... args
+)
+    -> TaskResult<
+        std::invoke_result_t<F, Args...>
+    >
+{
+    using Callable =
+        std::decay_t<F>;
+
+    using ArgsTuple =
+        std::tuple<std::decay_t<Args>...>;
+
+    using ReturnType =
+        std::invoke_result_t<F, Args...>;
+
+
+    static_assert(
+        std::is_invocable_v<
+            Callable&,
+            std::decay_t<Args>...
+        >,
+        "ThreadPool: retry callable is not invocable with the given arguments"
+    );
+
+
+    if(policy.max_attempts < 1)
+        policy.max_attempts = 1;
+
+
+    SubmitResult status =
+        SubmitResult::ACCEPTED;
+
+
+    return do_submit_token_ex(
+        priority,
+        token,
+        true,
+        std::function<void()>{},
+        true,
+        status,
+        [
+            policy,
+            token,
+            callable =
+                Callable(std::forward<F>(f)),
+            bound =
+                ArgsTuple(std::forward<Args>(args)...)
+        ]() mutable -> ReturnType
+        {
+            std::size_t attempt = 0;
+
+
+            for(;;)
+            {
+                /* A cancellation request wins over another attempt. */
+                token.throw_if_cancelled();
+
+
+                try
+                {
+                    if constexpr(
+                        std::is_void_v<ReturnType>
+                    )
+                    {
+                        std::apply(
+                            callable,
+                            bound
+                        );
+
+                        return;
+                    }
+                    else
+                    {
+                        return std::apply(
+                            callable,
+                            bound
+                        );
+                    }
+                }
+                catch(...)
+                {
+                    ++attempt;
+
+                    const std::exception_ptr error =
+                        std::current_exception();
+
+
+                    /*
+                     * Cancellation is a request, not a failure worth
+                     * repeating. The token check above covers the usual
+                     * case; this catches a callable that throws
+                     * TaskCancelled from inside its own body.
+                     */
+                    try
+                    {
+                        std::rethrow_exception(error);
+                    }
+                    catch(const TaskCancelled&)
+                    {
+                        throw;
+                    }
+                    catch(...)
+                    {
+                    }
+
+
+                    if(attempt >= policy.max_attempts)
+                        throw;
+
+
+                    if(policy.retry_if
+                        &&
+                        !policy.retry_if(error))
+                    {
+                        throw;
+                    }
+
+
+                    /*
+                     * Backoff in small slices so a cancel request during
+                     * a long delay is seen without waiting for it to end.
+                     */
+                    auto remaining =
+                        threadpool_detail::retry_backoff_delay(
+                            policy,
+                            attempt
+                        );
+
+
+                    while(remaining.count() > 0)
+                    {
+                        token.throw_if_cancelled();
+
+                        const auto slice =
+                            remaining < std::chrono::milliseconds(5)
+                                ? remaining
+                                : std::chrono::milliseconds(5);
+
+                        std::this_thread::sleep_for(slice);
+
+                        remaining -= slice;
+                    }
+                }
+            }
+        }
+    );
+}
+
+
+template <class F, class... Args>
+auto ThreadPool::submit_with_retry_priority(
+    int priority,
+    threadpool_detail::RetryPolicy policy,
+    F&& f,
+    Args&&... args
+)
+    -> std::future<
+        std::invoke_result_t<F, Args...>
+    >
+{
+    return std::move(
+        submit_with_retry_token(
+            priority,
+            std::move(policy),
+            CancellationToken{},
+            std::forward<F>(f),
+            std::forward<Args>(args)...
+        ).future
+    );
+}
+
+
+template <class F, class... Args>
+auto ThreadPool::submit_with_retry(
+    threadpool_detail::RetryPolicy policy,
+    F&& f,
+    Args&&... args
+)
+    -> std::future<
+        std::invoke_result_t<F, Args...>
+    >
+{
+    return submit_with_retry_priority(
+        0,
+        std::move(policy),
+        std::forward<F>(f),
+        std::forward<Args>(args)...
+    );
+}
+
+
+// ============================================================
+// submit_after (5.4.0)
+// ============================================================
+
+/*
+ * A dependency waiter is a normal task owning a promise. It is submitted
+ * through do_submit_token_ex with an on_abandon hook, so a waiter that is
+ * cleared, stopped or rejected still spends its one-shot flag and the
+ * caller's future completes with an error instead of hanging.
+ */
+template <class T, class F, class... Args>
+auto ThreadPool::submit_after_priority(
+    int priority,
+    std::vector<std::future<T>> deps,
+    F&& f,
+    Args&&... args
+)
+    -> std::future<
+        std::invoke_result_t<F, Args...>
+    >
+{
+    using ReturnType =
+        std::invoke_result_t<F, Args...>;
+
+    auto result_p =
+        std::make_shared<std::promise<ReturnType>>();
+
+    auto result_f = result_p->get_future();
+
+    /*
+     * One-shot guard shared by the wrapper and the abandon hook: exactly
+     * one of them is allowed to fulfil the promise.
+     */
+    auto settled =
+        std::make_shared<std::atomic<bool>>(false);
+
+    auto finish_with_error =
+        [result_p, settled](std::exception_ptr error)
+        {
+            bool expected = false;
+
+            if(!settled->compare_exchange_strong(
+                expected,
+                true,
+                std::memory_order_acq_rel
+            ))
+            {
+                return;
+            }
+
+            result_p->set_exception(error);
+        };
+
+
+    auto shared_deps =
+        std::make_shared<std::vector<std::future<T>>>(
+            std::move(deps)
+        );
+
+    SubmitResult status =
+        SubmitResult::ACCEPTED;
+
+
+    (void)do_submit_token_ex(
+        priority,
+        CancellationToken{},
+        true,
+        std::function<void()>(
+            [finish_with_error]()
+            {
+                finish_with_error(
+                    std::make_exception_ptr(
+                        std::runtime_error(
+                            "ThreadPool::submit_after: "
+                            "waiter was discarded"
+                        )
+                    )
+                );
+            }
+        ),
+        true,
+        status,
+        [
+            shared_deps,
+            finish_with_error,
+            result_p,
+            settled,
+            callable =
+                std::decay_t<F>(std::forward<F>(f)),
+            bound =
+                std::tuple<std::decay_t<Args>...>(
+                    std::forward<Args>(args)...
+                )
+        ]() mutable
+        {
+            try
+            {
+                /*
+                 * get() throws on a failed or cancelled dependency. No
+                 * separate error propagation is needed: the same
+                 * exception_ptr is delivered to the caller's future and
+                 * the callable is never entered.
+                 */
+                for(auto& dep : *shared_deps)
+                    dep.get();
+
+
+                if constexpr(std::is_void_v<ReturnType>)
+                {
+                    std::apply(
+                        std::move(callable),
+                        std::move(bound)
+                    );
+
+                    bool expected = false;
+
+                    if(settled->compare_exchange_strong(
+                        expected,
+                        true,
+                        std::memory_order_acq_rel
+                    ))
+                    {
+                        result_p->set_value();
+                    }
+                }
+                else
+                {
+                    ReturnType value =
+                        std::apply(
+                            std::move(callable),
+                            std::move(bound)
+                        );
+
+                    bool expected = false;
+
+                    if(settled->compare_exchange_strong(
+                        expected,
+                        true,
+                        std::memory_order_acq_rel
+                    ))
+                    {
+                        result_p->set_value(
+                            std::move(value)
+                        );
+                    }
+                }
+            }
+            catch(...)
+            {
+                finish_with_error(
+                    std::current_exception()
+                );
+            }
+        }
+    );
+
+
+    /*
+     * A rejected submission never reaches run_task(), so its on_abandon
+     * hook is not called. Spend the flag here so get() cannot block.
+     */
+    if(status == SubmitResult::REJECTED_FULL
+        ||
+        status == SubmitResult::REJECTED_STOPPED)
+    {
+        finish_with_error(
+            std::make_exception_ptr(
+                std::runtime_error(
+                    "ThreadPool::submit_after: "
+                    "waiter was rejected"
+                )
+            )
+        );
+    }
+
+
+    return result_f;
+}
+
+
+template <class T, class F, class... Args>
+auto ThreadPool::submit_after(
+    std::vector<std::future<T>> deps,
+    F&& f,
+    Args&&... args
+)
+    -> std::future<
+        std::invoke_result_t<F, Args...>
+    >
+{
+    return submit_after_priority(
+        0,
+        std::move(deps),
+        std::forward<F>(f),
+        std::forward<Args>(args)...
+    );
+}
+
+
+// ============================================================
 // do_submit
 // ============================================================
 
@@ -3658,10 +4429,20 @@ auto ThreadPool::do_submit_token_ex(
      * owns the cancellation check, so skipping it would strand the
      * group's pending counter.
      */
+    /*
+     * Shared slot for the exception the user callable threw. The
+     * packaged_task stores it in the future, but observers need the
+     * exception_ptr as well, so both closures point at the same cell.
+     */
+    auto observer_error =
+        std::make_shared<std::exception_ptr>();
+
+
     auto body =
         std::make_shared<Body>(
             [
                 this,
+                observer_error,
                 token,
                 skip_on_cancel,
                 callable =
@@ -3702,8 +4483,12 @@ auto ThreadPool::do_submit_token_ex(
                     /*
                      * packaged_task will store this exception in the future.
                      * Count it here too: callers that never call get() still
-                     * leave a trace in PoolMetrics.failed.
+                     * leave a trace in PoolMetrics.failed. Observers need the
+                     * exception_ptr as well; store it in the shared cell.
                      */
+                    *observer_error =
+                        std::current_exception();
+
                     failed_.fetch_add(
                         1,
                         std::memory_order_relaxed
@@ -3759,10 +4544,30 @@ auto ThreadPool::do_submit_token_ex(
     task.on_abandon = std::move(on_abandon);
 
     task.func =
-        [this, body, token]()
+        [
+            this,
+            body,
+            token,
+            observer_error,
+            sequence = task.sequence,
+            priority
+        ]()
         {
             std::atomic<TaskState>& state_ref =
                 body->state;
+
+
+            /*
+             * Identity shared with observers. Built once outside the hot
+             * path; only the fields relevant to a given event are filled
+             * before each dispatch.
+             */
+            TaskMeta meta;
+
+            meta.sequence = sequence;
+            meta.priority = priority;
+            meta.token = token;
+            meta.worker_id = current_worker_id();
 
 
             /*
@@ -3787,6 +4592,8 @@ auto ThreadPool::do_submit_token_ex(
                         1,
                         std::memory_order_relaxed
                     );
+
+                    notify_discard(meta);
                 }
 
 
@@ -3812,6 +4619,12 @@ auto ThreadPool::do_submit_token_ex(
              */
             const bool cancelled =
                 token.is_cancelled();
+
+
+            const auto started =
+                std::chrono::steady_clock::now();
+
+            notify_start(meta);
 
 
             running_.fetch_add(
@@ -3846,6 +4659,15 @@ auto ThreadPool::do_submit_token_ex(
             );
 
 
+            meta.duration =
+                std::chrono::duration_cast<
+                    std::chrono::nanoseconds
+                >(
+                    std::chrono::steady_clock::now()
+                    - started
+                );
+
+
             if(cancelled)
             {
                 /*
@@ -3878,6 +4700,8 @@ auto ThreadPool::do_submit_token_ex(
                     TaskState::CANCELLED,
                     std::memory_order_release
                 );
+
+                notify_cancel(meta);
             }
             else
             {
@@ -3886,10 +4710,21 @@ auto ThreadPool::do_submit_token_ex(
                     std::memory_order_release
                 );
 
-                completed_.fetch_add(
-                    1,
-                    std::memory_order_relaxed
-                );
+                if(*observer_error)
+                {
+                    meta.error = *observer_error;
+
+                    notify_failure(meta);
+                }
+                else
+                {
+                    completed_.fetch_add(
+                        1,
+                        std::memory_order_relaxed
+                    );
+
+                    notify_success(meta);
+                }
             }
         };
 
@@ -3911,6 +4746,10 @@ auto ThreadPool::do_submit_token_ex(
          * Nothing to do here: the worker notification - if any - already
          * happened inside enqueue_task(), while the lock was still held.
          */
+        notify_submit(
+            task.sequence,
+            task.priority
+        );
     }
     else if(result == SubmitResult::CALLER_RUNS)
     {
@@ -3920,6 +4759,11 @@ auto ThreadPool::do_submit_token_ex(
          * Execute the task here, outside of any lock, so that a blocked
          * producer still makes progress.
          */
+        notify_submit(
+            task.sequence,
+            task.priority
+        );
+
         run_task(task);
     }
     else
@@ -3931,6 +4775,14 @@ auto ThreadPool::do_submit_token_ex(
          * The handle keeps TaskBody alive, so the packaged_task has to be
          * abandoned explicitly to break the promise.
          */
+        TaskMeta discard_meta;
+
+        discard_meta.sequence = task.sequence;
+        discard_meta.priority = task.priority;
+        discard_meta.token = task.token;
+
+        notify_discard(discard_meta);
+
         body->task.reset();
 
 

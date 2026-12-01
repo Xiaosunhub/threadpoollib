@@ -1720,6 +1720,293 @@ bool ThreadPool::is_paused() const
 
 
 // ============================================================
+// Lifecycle observers (5.4.0)
+// ============================================================
+
+void ThreadPool::add_observer(
+    std::shared_ptr<PoolObserver> observer
+)
+{
+#if THREADPOOL_CFG_ENABLE_OBSERVERS
+    if(!observer)
+        return;
+
+
+    std::lock_guard<std::mutex> lock(observers_mtx_);
+
+    auto next =
+        std::make_shared<
+            std::vector<std::shared_ptr<PoolObserver>>
+        >(*observers_);
+
+    next->push_back(std::move(observer));
+
+    observers_ = std::move(next);
+#else
+    (void)observer;
+#endif
+}
+
+
+void ThreadPool::remove_observer(
+    const PoolObserver* observer
+)
+{
+#if THREADPOOL_CFG_ENABLE_OBSERVERS
+    if(!observer)
+        return;
+
+
+    std::lock_guard<std::mutex> lock(observers_mtx_);
+
+    auto next =
+        std::make_shared<
+            std::vector<std::shared_ptr<PoolObserver>>
+        >();
+
+    next->reserve(observers_->size());
+
+    for(const auto& o : *observers_)
+    {
+        if(o.get() != observer)
+            next->push_back(o);
+    }
+
+    observers_ = std::move(next);
+#else
+    (void)observer;
+#endif
+}
+
+
+void ThreadPool::clear_observers()
+{
+#if THREADPOOL_CFG_ENABLE_OBSERVERS
+    std::lock_guard<std::mutex> lock(observers_mtx_);
+
+    observers_ =
+        std::make_shared<
+            std::vector<std::shared_ptr<PoolObserver>>
+        >();
+#endif
+}
+
+
+/*
+ * Every notify_* helper follows the same shape: copy the snapshot under
+ * the lock, then dispatch with no lock held. A callback that throws (or
+ * that calls back into the pool) can neither break the task nor deadlock
+ * against add_observer().
+ */
+void ThreadPool::notify_submit(
+    std::uint64_t sequence,
+    int priority
+)
+{
+#if THREADPOOL_CFG_ENABLE_OBSERVERS
+    std::shared_ptr<
+        std::vector<std::shared_ptr<PoolObserver>>
+    > snapshot;
+
+    {
+        std::lock_guard<std::mutex> lock(observers_mtx_);
+
+        snapshot = observers_;
+    }
+
+    if(!snapshot || snapshot->empty())
+        return;
+
+
+    TaskMeta meta;
+
+    meta.sequence = sequence;
+    meta.priority = priority;
+    meta.worker_id = current_worker_id();
+
+    for(const auto& observer : *snapshot)
+    {
+        try
+        {
+            observer->on_submit(meta);
+        }
+        catch(...)
+        {
+        }
+    }
+#else
+    (void)sequence;
+    (void)priority;
+#endif
+}
+
+
+void ThreadPool::notify_start(const TaskMeta& meta)
+{
+#if THREADPOOL_CFG_ENABLE_OBSERVERS
+    std::shared_ptr<
+        std::vector<std::shared_ptr<PoolObserver>>
+    > snapshot;
+
+    {
+        std::lock_guard<std::mutex> lock(observers_mtx_);
+
+        snapshot = observers_;
+    }
+
+    if(!snapshot || snapshot->empty())
+        return;
+
+
+    for(const auto& observer : *snapshot)
+    {
+        try
+        {
+            observer->on_start(meta);
+        }
+        catch(...)
+        {
+        }
+    }
+#else
+    (void)meta;
+#endif
+}
+
+
+void ThreadPool::notify_success(const TaskMeta& meta)
+{
+#if THREADPOOL_CFG_ENABLE_OBSERVERS
+    std::shared_ptr<
+        std::vector<std::shared_ptr<PoolObserver>>
+    > snapshot;
+
+    {
+        std::lock_guard<std::mutex> lock(observers_mtx_);
+
+        snapshot = observers_;
+    }
+
+    if(!snapshot || snapshot->empty())
+        return;
+
+
+    for(const auto& observer : *snapshot)
+    {
+        try
+        {
+            observer->on_success(meta);
+        }
+        catch(...)
+        {
+        }
+    }
+#else
+    (void)meta;
+#endif
+}
+
+
+void ThreadPool::notify_failure(const TaskMeta& meta)
+{
+#if THREADPOOL_CFG_ENABLE_OBSERVERS
+    std::shared_ptr<
+        std::vector<std::shared_ptr<PoolObserver>>
+    > snapshot;
+
+    {
+        std::lock_guard<std::mutex> lock(observers_mtx_);
+
+        snapshot = observers_;
+    }
+
+    if(!snapshot || snapshot->empty())
+        return;
+
+
+    for(const auto& observer : *snapshot)
+    {
+        try
+        {
+            observer->on_failure(meta);
+        }
+        catch(...)
+        {
+        }
+    }
+#else
+    (void)meta;
+#endif
+}
+
+
+void ThreadPool::notify_cancel(const TaskMeta& meta)
+{
+#if THREADPOOL_CFG_ENABLE_OBSERVERS
+    std::shared_ptr<
+        std::vector<std::shared_ptr<PoolObserver>>
+    > snapshot;
+
+    {
+        std::lock_guard<std::mutex> lock(observers_mtx_);
+
+        snapshot = observers_;
+    }
+
+    if(!snapshot || snapshot->empty())
+        return;
+
+
+    for(const auto& observer : *snapshot)
+    {
+        try
+        {
+            observer->on_cancel(meta);
+        }
+        catch(...)
+        {
+        }
+    }
+#else
+    (void)meta;
+#endif
+}
+
+
+void ThreadPool::notify_discard(const TaskMeta& meta)
+{
+#if THREADPOOL_CFG_ENABLE_OBSERVERS
+    std::shared_ptr<
+        std::vector<std::shared_ptr<PoolObserver>>
+    > snapshot;
+
+    {
+        std::lock_guard<std::mutex> lock(observers_mtx_);
+
+        snapshot = observers_;
+    }
+
+    if(!snapshot || snapshot->empty())
+        return;
+
+
+    for(const auto& observer : *snapshot)
+    {
+        try
+        {
+            observer->on_discard(meta);
+        }
+        catch(...)
+        {
+        }
+    }
+#else
+    (void)meta;
+#endif
+}
+
+
+// ============================================================
 // clear
 // ============================================================
 

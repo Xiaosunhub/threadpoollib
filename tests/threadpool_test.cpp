@@ -3189,14 +3189,19 @@ void test_v510_deadlines()
         );
 
 
+        /*
+         * packaged_task fulfils the future before task.func finishes its
+         * metric bookkeeping. Wait for the pool to drain so the counters
+         * are settled, otherwise this assertion races the wrapper.
+         */
+        pool.wait();
+
         expect(
             pool.get_metrics().timed_out >= 1
                 &&
             pool.get_metrics().token_cancelled >= 1,
             "v5.1 deadline: timed_out metric is recorded"
         );
-
-        pool.wait();
     }
 
 
@@ -4273,14 +4278,14 @@ void test_v530_config_and_generics()
         );
 
         expect(
-            std::string(THREADPOOL_VERSION_STRING) == "5.3.0"
+            std::string(THREADPOOL_VERSION_STRING) == "5.4.0"
                 &&
             THREADPOOL_VERSION_MAJOR == 5
                 &&
-            THREADPOOL_VERSION_MINOR == 3
+            THREADPOOL_VERSION_MINOR == 4
                 &&
             THREADPOOL_VERSION_PATCH == 0,
-            "v5.3.0 version macros are consistent"
+            "v5.4.0 version macros are consistent"
         );
     }
 
@@ -4572,6 +4577,653 @@ void test_v530_config_and_generics()
 }
 
 
+void test_v540_retry_dag_observers()
+{
+    /*
+     * ---- Retry: succeeds on a later attempt -------------------------
+     */
+    {
+        ThreadPool pool;
+
+        std::atomic<int> attempts{0};
+
+        threadpool_detail::RetryPolicy policy;
+        policy.max_attempts = 4;
+        policy.backoff = threadpool_detail::RetryBackoff::NONE;
+
+        auto f =
+            pool.submit_with_retry(
+                policy,
+                [&attempts]()
+                {
+                    if(attempts.fetch_add(1) + 1 < 3)
+                        throw std::runtime_error("transient");
+
+                    return 42;
+                }
+            );
+
+        expect(
+            f.get() == 42 && attempts.load() == 3,
+            "v5.4.0 retry succeeds on a later attempt"
+        );
+    }
+
+
+    /*
+     * ---- Retry: exhausted attempts rethrow the last exception --------
+     */
+    {
+        ThreadPool pool;
+
+        std::atomic<int> attempts{0};
+
+        threadpool_detail::RetryPolicy policy;
+        policy.max_attempts = 3;
+        policy.backoff = threadpool_detail::RetryBackoff::NONE;
+
+        auto f =
+            pool.submit_with_retry(
+                policy,
+                [&attempts]() -> int
+                {
+                    attempts.fetch_add(1);
+
+                    throw std::runtime_error("persistent");
+                }
+            );
+
+        bool got_error = false;
+
+        try
+        {
+            (void)f.get();
+        }
+        catch(const std::runtime_error& e)
+        {
+            got_error =
+                std::string(e.what()) == "persistent";
+        }
+
+        expect(
+            got_error && attempts.load() == 3,
+            "v5.4.0 retry exhausts attempts and rethrows"
+        );
+    }
+
+
+    /*
+     * ---- Retry: retry_if predicate stops early ----------------------
+     */
+    {
+        ThreadPool pool;
+
+        std::atomic<int> attempts{0};
+
+        threadpool_detail::RetryPolicy policy;
+        policy.max_attempts = 5;
+        policy.retry_if =
+            [](std::exception_ptr)
+            {
+                return false;
+            };
+
+        auto f =
+            pool.submit_with_retry(
+                policy,
+                [&attempts]() -> int
+                {
+                    attempts.fetch_add(1);
+
+                    throw std::runtime_error("no-retry");
+                }
+            );
+
+        bool got_error = false;
+
+        try
+        {
+            (void)f.get();
+        }
+        catch(const std::runtime_error&)
+        {
+            got_error = true;
+        }
+
+        expect(
+            got_error && attempts.load() == 1,
+            "v5.4.0 retry predicate can veto retries"
+        );
+    }
+
+
+    /*
+     * ---- Retry: void callable and linear backoff --------------------
+     */
+    {
+        ThreadPool pool;
+
+        std::atomic<int> attempts{0};
+
+        threadpool_detail::RetryPolicy policy;
+        policy.max_attempts = 3;
+        policy.backoff = threadpool_detail::RetryBackoff::LINEAR;
+        policy.initial_delay = std::chrono::milliseconds(1);
+        policy.max_delay = std::chrono::milliseconds(2);
+
+        auto f =
+            pool.submit_with_retry(
+                policy,
+                [&attempts]()
+                {
+                    if(attempts.fetch_add(1) + 1 < 3)
+                        throw std::runtime_error("flaky");
+                }
+            );
+
+        bool ok = true;
+
+        try
+        {
+            f.get();
+        }
+        catch(...)
+        {
+            ok = false;
+        }
+
+        expect(
+            ok && attempts.load() == 3,
+            "v5.4.0 retry supports void callables with backoff"
+        );
+    }
+
+
+    /*
+     * ---- Retry: cancellation during backoff is honoured -------------
+     */
+    {
+        ThreadPool pool;
+
+        std::atomic<int> attempts{0};
+
+        threadpool_detail::RetryPolicy policy;
+        policy.max_attempts = 100;
+        policy.backoff = threadpool_detail::RetryBackoff::FIXED;
+        policy.initial_delay = std::chrono::milliseconds(20);
+        policy.max_delay = std::chrono::milliseconds(20);
+
+        CancellationSource source;
+
+        auto f =
+            pool.submit_with_retry_token(
+                0,
+                policy,
+                source.token(),
+                [&attempts]() -> int
+                {
+                    attempts.fetch_add(1);
+
+                    throw std::runtime_error("again");
+                }
+            ).future;
+
+        sleep_ms(30);
+
+        source.request_cancel();
+
+        bool cancelled = false;
+
+        try
+        {
+            (void)f.get();
+        }
+        catch(const TaskCancelled&)
+        {
+            cancelled = true;
+        }
+
+        expect(
+            cancelled,
+            "v5.4.0 retry observes cancellation during backoff"
+        );
+    }
+
+
+    /*
+     * ---- DAG: dependencies run before the dependent callable --------
+     */
+    {
+        ThreadPool pool;
+
+        std::atomic<int> order{0};
+
+        std::vector<std::future<int>> deps;
+
+        deps.push_back(
+            pool.submit(
+                [&order]()
+                {
+                    order.fetch_add(1);
+
+                    return 10;
+                }
+            )
+        );
+
+        deps.push_back(
+            pool.submit(
+                [&order]()
+                {
+                    order.fetch_add(1);
+
+                    return 32;
+                }
+            )
+        );
+
+        auto combined =
+            pool.submit_after(
+                std::move(deps),
+                [&order](int a, int b)
+                {
+                    expect(
+                        order.load() == 2,
+                        "v5.4.0 DAG callable sees all dependencies done"
+                    );
+
+                    order.fetch_add(1);
+
+                    return a + b;
+                },
+                10,
+                32
+            );
+
+        expect(
+            combined.get() == 42 && order.load() == 3,
+            "v5.4.0 DAG combines dependency results"
+        );
+    }
+
+
+    /*
+     * ---- DAG: a failing dependency propagates, callable skipped -----
+     */
+    {
+        ThreadPool pool;
+
+        std::atomic<int> ran{0};
+
+        std::vector<std::future<int>> deps;
+
+        deps.push_back(
+            pool.submit(
+                []() -> int
+                {
+                    throw std::runtime_error("dep-failure");
+                }
+            )
+        );
+
+        auto joined =
+            pool.submit_after(
+                std::move(deps),
+                [&ran]()
+                {
+                    ran.fetch_add(1);
+
+                    return 1;
+                }
+            );
+
+        bool propagated = false;
+
+        try
+        {
+            (void)joined.get();
+        }
+        catch(const std::runtime_error& e)
+        {
+            propagated =
+                std::string(e.what()) == "dep-failure";
+        }
+
+        expect(
+            propagated && ran.load() == 0,
+            "v5.4.0 DAG propagates dependency failure"
+        );
+    }
+
+
+    /*
+     * ---- DAG: empty dependency set runs immediately -----------------
+     */
+    {
+        ThreadPool pool;
+
+        std::vector<std::future<int>> deps;
+
+        auto f =
+            pool.submit_after(
+                std::move(deps),
+                []()
+                {
+                    return 7;
+                }
+            );
+
+        expect(
+            f.get() == 7,
+            "v5.4.0 DAG runs with an empty dependency set"
+        );
+    }
+
+
+    /*
+     * ---- DAG: a discarded waiter completes with an error ------------
+     */
+    {
+        ThreadPool::Config cfg;
+
+        cfg.min_threads = 1;
+        cfg.max_threads = 1;
+        cfg.max_queue = 8;
+
+        ThreadPool pool(cfg);
+
+        auto blocker =
+            pool.submit(
+                []()
+                {
+                    sleep_ms(80);
+                }
+            );
+
+        auto pending =
+            pool.submit_after(
+                std::vector<std::future<int>>{},
+                []()
+                {
+                    return 5;
+                }
+            );
+
+        pool.stop(PoolStopMode::IMMEDIATE);
+
+        bool completed = false;
+
+        if(pending.wait_for(
+            std::chrono::seconds(2)
+        ) == std::future_status::ready)
+        {
+            try
+            {
+                (void)pending.get();
+            }
+            catch(const std::exception&)
+            {
+            }
+
+            completed = true;
+        }
+
+        expect(
+            completed,
+            "v5.4.0 DAG discarded waiter does not hang"
+        );
+
+        try
+        {
+            (void)blocker.get();
+        }
+        catch(...)
+        {
+        }
+    }
+
+
+    /*
+     * ---- Observers: the full lifecycle of a successful task ---------
+     */
+    {
+        ThreadPool pool;
+
+        struct RecordingObserver : PoolObserver
+        {
+            std::atomic<int> submitted{0};
+            std::atomic<int> started{0};
+            std::atomic<int> succeeded{0};
+            std::atomic<int> failed{0};
+            std::atomic<int> cancelled{0};
+            std::atomic<int> discarded{0};
+
+            std::atomic<int> bad_duration{0};
+
+            void on_submit(const TaskMeta&) override
+            {
+                submitted.fetch_add(1);
+            }
+
+            void on_start(const TaskMeta&) override
+            {
+                started.fetch_add(1);
+            }
+
+            void on_success(const TaskMeta& meta) override
+            {
+                if(meta.duration.count() >= 0)
+                    succeeded.fetch_add(1);
+                else
+                    bad_duration.fetch_add(1);
+            }
+
+            void on_failure(const TaskMeta& meta) override
+            {
+                if(meta.error)
+                    failed.fetch_add(1);
+            }
+
+            void on_cancel(const TaskMeta&) override
+            {
+                cancelled.fetch_add(1);
+            }
+
+            void on_discard(const TaskMeta&) override
+            {
+                discarded.fetch_add(1);
+            }
+        };
+
+        auto observer =
+            std::make_shared<RecordingObserver>();
+
+        pool.add_observer(observer);
+
+        auto f =
+            pool.submit(
+                []()
+                {
+                    return 1;
+                }
+            );
+
+        (void)f.get();
+
+        pool.wait();
+
+        expect(
+            observer->submitted.load() >= 1
+                &&
+            observer->started.load() >= 1
+                &&
+            observer->succeeded.load() >= 1,
+            "v5.4.0 observers see submit/start/success events"
+        );
+
+        expect(
+            observer->bad_duration.load() == 0,
+            "v5.4.0 observer success meta carries a duration"
+        );
+    }
+
+
+    /*
+     * ---- Observers: failure is observed with its exception ----------
+     */
+    {
+        ThreadPool pool;
+
+        struct FailureObserver : PoolObserver
+        {
+            std::atomic<int> failures{0};
+            std::atomic<int> successes{0};
+
+            void on_failure(const TaskMeta& meta) override
+            {
+                if(meta.error)
+                    failures.fetch_add(1);
+            }
+
+            void on_success(const TaskMeta&) override
+            {
+                successes.fetch_add(1);
+            }
+        };
+
+        auto observer =
+            std::make_shared<FailureObserver>();
+
+        pool.add_observer(observer);
+
+        auto f =
+            pool.submit(
+                []() -> int
+                {
+                    throw std::runtime_error("observer-error");
+                }
+            );
+
+        bool threw = false;
+
+        try
+        {
+            (void)f.get();
+        }
+        catch(const std::runtime_error&)
+        {
+            threw = true;
+        }
+
+        pool.wait();
+
+        expect(
+            threw
+                &&
+            observer->failures.load() >= 1
+                &&
+            observer->successes.load() == 0,
+            "v5.4.0 observers see failure with exception_ptr"
+        );
+    }
+
+
+    /*
+     * ---- Observers: a throwing observer cannot break a task ---------
+     */
+    {
+        ThreadPool pool;
+
+        struct ThrowingObserver : PoolObserver
+        {
+            void on_start(const TaskMeta&) override
+            {
+                throw std::runtime_error("observer-bug");
+            }
+
+            void on_success(const TaskMeta&) override
+            {
+                throw std::runtime_error("observer-bug");
+            }
+        };
+
+        pool.add_observer(
+            std::make_shared<ThrowingObserver>()
+        );
+
+        auto f =
+            pool.submit(
+                []()
+                {
+                    return 99;
+                }
+            );
+
+        bool ok = true;
+
+        try
+        {
+            ok = f.get() == 99;
+        }
+        catch(...)
+        {
+            ok = false;
+        }
+
+        expect(
+            ok,
+            "v5.4.0 observer exceptions are isolated from tasks"
+        );
+    }
+
+
+    /*
+     * ---- Observers: remove and clear stop notifications -------------
+     */
+    {
+        ThreadPool pool;
+
+        struct CountingObserver : PoolObserver
+        {
+            std::atomic<int> submits{0};
+
+            void on_submit(const TaskMeta&) override
+            {
+                submits.fetch_add(1);
+            }
+        };
+
+        auto observer =
+            std::make_shared<CountingObserver>();
+
+        pool.add_observer(observer);
+
+        (void)pool.submit(
+            []()
+            {
+            }
+        ).get();
+
+        const int before = observer->submits.load();
+
+        pool.remove_observer(observer.get());
+
+        (void)pool.submit(
+            []()
+            {
+            }
+        ).get();
+
+        expect(
+            before >= 1
+                &&
+            observer->submits.load() == before,
+            "v5.4.0 remove_observer stops notifications"
+        );
+    }
+}
+
+
 int main()
 {
     test_basics();
@@ -4619,6 +5271,8 @@ int main()
     test_v520_periodic_tasks();
 
     test_v530_config_and_generics();
+
+    test_v540_retry_dag_observers();
 
 
     std::printf(
