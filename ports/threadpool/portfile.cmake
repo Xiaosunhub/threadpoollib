@@ -5,8 +5,8 @@ vcpkg_check_linkage(
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO Xiaosunhub/threadpoollib
-    REF v5.4.0
-    SHA512  906b30bdce611845f3f62029c90e7557ef798754798eb3578e78fded184dba5aa81f90f6a3579e6ead6501483b6ff7d24214ba62f6f18d29b86cd46425f00fe5
+    REF v5.5.0
+    SHA512  f011c649c3dd2a73c51f0ee4f8abce92fc123d4438bca931bc473d0c5b5e8253059b1bf9fd1a7dbb3f274ed4d84c2e6c7f7b0c95a871a4167b533faa0061fb58
     HEAD_REF main
 )
 
