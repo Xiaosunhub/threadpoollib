@@ -29,6 +29,9 @@ translation unit.
 - Generic result adapters for non-movable types (`submit_discard`,
   `submit_shared`).
 - Compile-time configuration macros and runtime `PoolMetrics`.
+- Modular headers (5.5.0): each shared type lives in its own includable
+  header; auxiliary headers add parallel algorithms, an MPMC channel and
+  a serial executor.
 
 ## Build
 
@@ -227,6 +230,73 @@ Define `THREADPOOL_CFG_ENABLE_OBSERVERS=0` before including the header
 to compile out all notification sites; `add_observer` then becomes a
 no-op.
 
+## Header layout and auxiliary headers (5.5.0)
+
+`#include <threadpool.hpp>` still exposes the whole library, unchanged.
+The shared types now also live in focused headers that can be included
+on their own, which keeps compile times down when only part of the API
+is needed:
+
+| Header | Contents |
+|---|---|
+| `threadpool_config.hpp` | `THREADPOOL_CFG_*` macros and version macros |
+| `threadpool_fwd.hpp` | enums, detail traits, forward declarations |
+| `threadpool_cancel.hpp` | `CancellationToken` / `CancellationSource` / `TaskCancelled` |
+| `threadpool_observer.hpp` | `TaskMeta` / `PoolObserver` |
+| `threadpool_retry.hpp` | `RetryPolicy` and backoff helper |
+| `threadpool_periodic.hpp` | periodic chain and `PeriodicTaskHandle` |
+| `threadpool_handle.hpp` | `TaskHandle` / `TaskResult` / `PoolMetrics` |
+
+Three optional headers add new capabilities. Each includes its
+dependencies, so include it after `threadpool.hpp`:
+
+```cpp
+#include <threadpool.hpp>
+#include <threadpool_algorithms.hpp>
+#include <threadpool_channel.hpp>
+#include <threadpool_executors.hpp>
+```
+
+**`threadpool_algorithms.hpp`** — parallel, index-based STL algorithms
+built on `parallel_for`. They return `std::future<void>`; wait on it
+before reading the output. All take random-access iterators:
+
+- `parallel_fill(pool, first, last, value, grainsize = 0)`
+- `parallel_iota(pool, first, last, start, grainsize = 0)`
+- `parallel_transform(pool, first, last, out, op, grainsize = 0)`
+- `parallel_sort(pool, first, last, comp = {}, grainsize = 0)` — sort
+  chunks in parallel, then k-way merge on the caller thread.
+- `parallel_inclusive_scan(pool, first, last, out, op = {}, grainsize = 0)`
+
+**`threadpool_channel.hpp`** — `Channel<T>`, a bounded MPMC value
+channel with `push` / `pop` / `try_push` / `try_pop`, `close`, `size`.
+A capacity of 0 is unbounded. Blocking calls accept a
+`CancellationToken` and return `false` / `nullopt` on cancellation.
+A closed channel refuses new values but still drains buffered ones.
+
+```cpp
+Channel<int> ch(64);
+
+ch.push(1);
+
+auto value = ch.pop();   // std::optional<int>
+```
+
+**`threadpool_executors.hpp`** — `serial_executor`, which posts tasks to
+a pool in strict submission order, one at a time, without dedicating a
+worker thread. A failing task does not stall the chain. It occupies a
+worker while waiting for its predecessor, so keep a spare worker.
+
+```cpp
+ThreadPool pool;
+
+serial_executor exec(pool);
+
+auto f = exec.post([](int x) { return x + 1; }, 41);
+
+exec.drain();            // wait for all posted tasks
+```
+
 ## Compile-time configuration
 
 The header accepts the following macros, all with defaults. Define
@@ -271,4 +341,5 @@ The header documents each release in its leading comment: 4.0.0
 (work-stealing scheduler), 5.0.0 (execution context and cancellation),
 5.0.1 (abandon hooks), 5.1.0 (lazy deadlines), 5.1.1 (composition
 hardening), 5.2.0 (periodic tasks), 5.3.0 (configuration macros and
-generic adapters), 5.4.0 (retry, dependency DAG and observers).
+generic adapters), 5.4.0 (retry, dependency DAG and observers),
+5.5.0 (modular headers, parallel algorithms, channel, serial executor).

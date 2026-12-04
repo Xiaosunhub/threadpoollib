@@ -11,6 +11,11 @@
 
 #include "threadpool.hpp"
 
+/* v5.5.0 auxiliary headers: must compile alongside the umbrella. */
+#include "threadpool_algorithms.hpp"
+#include "threadpool_channel.hpp"
+#include "threadpool_executors.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -4278,14 +4283,14 @@ void test_v530_config_and_generics()
         );
 
         expect(
-            std::string(THREADPOOL_VERSION_STRING) == "5.4.0"
+            std::string(THREADPOOL_VERSION_STRING) == "5.5.0"
                 &&
             THREADPOOL_VERSION_MAJOR == 5
                 &&
-            THREADPOOL_VERSION_MINOR == 4
+            THREADPOOL_VERSION_MINOR == 5
                 &&
             THREADPOOL_VERSION_PATCH == 0,
-            "v5.4.0 version macros are consistent"
+            "v5.5.0 version macros are consistent"
         );
     }
 
@@ -5224,6 +5229,369 @@ void test_v540_retry_dag_observers()
 }
 
 
+void test_v550_aux_headers()
+{
+    /* ---- Header split: umbrella still exposes every split type ------ */
+    {
+        static_assert(
+            std::is_same_v<
+                decltype(ThreadPool::current_token()),
+                CancellationToken
+            >,
+            "v5.5.0 umbrella still exports CancellationToken"
+        );
+
+        expect(
+            std::string(THREADPOOL_VERSION_STRING) == "5.5.0",
+            "v5.5.0 version macro visible through umbrella"
+        );
+    }
+
+
+    /* ---- parallel_fill / iota / transform --------------------------- */
+    {
+        ThreadPool pool;
+
+        std::vector<int> data(16, 0);
+
+        parallel_fill(
+            pool,
+            data.begin(),
+            data.end(),
+            9
+        ).get();
+
+        bool all_nine = true;
+
+        for(int v : data)
+            all_nine = all_nine && v == 9;
+
+        expect(
+            all_nine,
+            "v5.5.0 parallel_fill sets every element"
+        );
+
+        parallel_iota(
+            pool,
+            data.begin(),
+            data.end(),
+            0
+        ).get();
+
+        bool ordered = true;
+
+        for(std::size_t i = 0; i < data.size(); ++i)
+            ordered = ordered
+                && data[i] == static_cast<int>(i);
+
+        expect(
+            ordered,
+            "v5.5.0 parallel_iota writes an increasing sequence"
+        );
+
+        std::vector<int> doubled(data.size(), 0);
+
+        parallel_transform(
+            pool,
+            data.begin(),
+            data.end(),
+            doubled.begin(),
+            [](int x)
+            {
+                return x * 2;
+            }
+        ).get();
+
+        bool ok = true;
+
+        for(std::size_t i = 0; i < doubled.size(); ++i)
+            ok = ok && doubled[i] == static_cast<int>(i) * 2;
+
+        expect(
+            ok,
+            "v5.5.0 parallel_transform maps every element"
+        );
+    }
+
+
+    /* ---- parallel_sort ---------------------------------------------- */
+    {
+        ThreadPool pool;
+
+        std::vector<int> data(256);
+
+        for(std::size_t i = 0; i < data.size(); ++i)
+            data[i] =
+                static_cast<int>(
+                    (i * 37 + 11) % 256
+                );
+
+        parallel_sort(
+            pool,
+            data.begin(),
+            data.end(),
+            std::less<int>{},
+            32
+        ).get();
+
+        bool sorted =
+            std::is_sorted(
+                data.begin(),
+                data.end()
+            );
+
+        expect(
+            sorted,
+            "v5.5.0 parallel_sort orders the range"
+        );
+    }
+
+
+    /* ---- parallel_inclusive_scan ------------------------------------ */
+    {
+        ThreadPool pool;
+
+        std::vector<int> input(64, 1);
+        std::vector<int> output(64, 0);
+
+        parallel_inclusive_scan(
+            pool,
+            input.begin(),
+            input.end(),
+            output.begin(),
+            std::plus<int>{},
+            8
+        ).get();
+
+        bool ok = true;
+
+        for(std::size_t i = 0; i < output.size(); ++i)
+            ok = ok && output[i] == static_cast<int>(i) + 1;
+
+        expect(
+            ok,
+            "v5.5.0 parallel_inclusive_scan computes prefixes"
+        );
+    }
+
+
+    /* ---- Channel: FIFO, bounded back-pressure and close ------------- */
+    {
+        Channel<int> channel(4);
+
+        expect(
+            channel.try_push(1)
+                &&
+            channel.try_push(2)
+                &&
+            channel.try_push(3)
+                &&
+            channel.try_push(4),
+            "v5.5.0 channel accepts values up to capacity"
+        );
+
+        expect(
+            !channel.try_push(5)
+                &&
+            channel.size() == 4,
+            "v5.5.0 channel rejects a value when full"
+        );
+
+        auto a = channel.pop();
+        auto b = channel.pop();
+
+        expect(
+            a && *a == 1 && b && *b == 2,
+            "v5.5.0 channel pops in FIFO order"
+        );
+
+        channel.close();
+
+        expect(
+            !channel.try_push(6)
+                &&
+            channel.is_closed(),
+            "v5.5.0 closed channel refuses pushes"
+        );
+
+        auto c = channel.pop();
+        auto d = channel.pop();
+
+        expect(
+            c && *c == 3 && d && *d == 4,
+            "v5.5.0 closed channel still drains buffered values"
+        );
+
+        expect(
+            !channel.pop().has_value(),
+            "v5.5.0 empty closed channel returns no value"
+        );
+    }
+
+
+    /* ---- Channel: blocking producer/consumer across threads --------- */
+    {
+        Channel<int> channel(2);
+
+        ThreadPool pool;
+
+        std::atomic<int> sum{0};
+
+        auto consumer =
+            std::async(
+                std::launch::async,
+                [&channel, &sum]()
+                {
+                    for(int i = 0; i < 20; ++i)
+                    {
+                        auto v = channel.pop();
+
+                        if(v)
+                            sum.fetch_add(*v);
+                    }
+                }
+            );
+
+        for(int i = 1; i <= 20; ++i)
+            channel.push(i);
+
+        consumer.wait();
+
+        expect(
+            sum.load() == 210,
+            "v5.5.0 channel streams values across threads"
+        );
+
+        channel.close();
+    }
+
+
+    /* ---- Channel: cancellation releases a blocked pop --------------- */
+    {
+        Channel<int> channel(0);
+
+        CancellationSource source;
+
+        auto future =
+            std::async(
+                std::launch::async,
+                [&channel, &source]()
+                {
+                    return channel.pop(
+                        source.token()
+                    );
+                }
+            );
+
+        sleep_ms(20);
+
+        source.request_cancel();
+
+        auto value = future.get();
+
+        expect(
+            !value.has_value(),
+            "v5.5.0 channel pop observes cancellation"
+        );
+    }
+
+
+    /* ---- serial_executor: strict FIFO, one at a time ---------------- */
+    {
+        ThreadPool pool;
+
+        serial_executor exec(pool);
+
+        std::vector<int> order;
+
+        std::mutex order_mtx;
+
+        for(int i = 0; i < 12; ++i)
+        {
+            (void)exec.post(
+                [&order, &order_mtx, i]()
+                {
+                    sleep_ms(2);
+
+                    std::lock_guard<std::mutex> lock(
+                        order_mtx
+                    );
+
+                    order.push_back(i);
+                }
+            );
+        }
+
+        exec.drain();
+
+        bool ordered = order.size() == 12;
+
+        for(std::size_t i = 0; i < order.size(); ++i)
+            ordered = ordered
+                && order[i] == static_cast<int>(i);
+
+        expect(
+            ordered,
+            "v5.5.0 serial_executor preserves submission order"
+        );
+    }
+
+
+    /* ---- serial_executor: results and exceptions -------------------- */
+    {
+        ThreadPool pool;
+
+        serial_executor exec(pool);
+
+        auto good =
+            exec.post(
+                [](int x)
+                {
+                    return x + 1;
+                },
+                41
+            );
+
+        auto bad =
+            exec.post(
+                []() -> int
+                {
+                    throw std::runtime_error("exec-error");
+                }
+            );
+
+        auto after =
+            exec.post(
+                []()
+                {
+                    return 7;
+                }
+            );
+
+        expect(
+            good.get() == 42,
+            "v5.5.0 serial_executor forwards results"
+        );
+
+        bool threw = false;
+
+        try
+        {
+            (void)bad.get();
+        }
+        catch(const std::runtime_error&)
+        {
+            threw = true;
+        }
+
+        expect(
+            threw && after.get() == 7,
+            "v5.5.0 serial_executor isolates a failing task"
+        );
+    }
+}
+
+
 int main()
 {
     test_basics();
@@ -5273,6 +5641,8 @@ int main()
     test_v530_config_and_generics();
 
     test_v540_retry_dag_observers();
+
+    test_v550_aux_headers();
 
 
     std::printf(
